@@ -56,6 +56,18 @@ jobs:
             echo "has_keystore=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # A push to main publishes a public release that the app's updater
+      # installs over existing installs. Android only installs an update signed
+      # with the same key as the installed app, so a release must always carry
+      # the one release key. Without it the build would fall back to the
+      # runner's throwaway debug key (a new one every run): debuggable, and
+      # impossible to update from. Stop here instead of publishing that.
+      - name: Require Release Keystore for Publishing
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.keystore.outputs.has_keystore != 'true'
+        run: |
+          echo "::error::KEYSTORE_BASE64 secret is not set. Refusing to publish a debug-signed release. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD in the repository's Actions secrets."
+          exit 1
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -73,9 +85,11 @@ jobs:
         id: version
         run: |
           VER=$(grep 'bitchordVersionName' build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          CODE=$(grep 'extra\["bitchordVersionCode"\]' build.gradle.kts | sed -E 's/.*= *([0-9]+).*/\1/')
           SUFFIX=$(grep 'bitchordBetaSuffix' build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -n "$SUFFIX" ]; then VER="${VER}-${SUFFIX}"; fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
           mkdir -p release-assets
           if [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ]; then
             SRC_DIR="app/build/outputs/apk/prod/release"
@@ -87,6 +101,21 @@ jobs:
           cp "$ARM64" "release-assets/Nevera-v${VER}-arm64.apk"
           cp "$UNIV" "release-assets/Nevera-v${VER}-universal.apk"
           ls -lh release-assets/
+
+      # Belt and braces for the step above: whatever signed these, a release
+      # must not go out under a debug certificate.
+      - name: Verify Release Signature
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner
+          for APK in release-assets/*.apk; do
+            CERTS=$("$APKSIGNER" verify --print-certs "$APK")
+            echo "$CERTS" | grep -E "Signer #1 certificate (DN|SHA-256)" || true
+            if echo "$CERTS" | grep -q "CN=Android Debug"; then
+              echo "::error::$APK is signed with a debug certificate. Refusing to publish it."
+              exit 1
+            fi
+          done
 
       - name: Upload Nevera APK Artifact
         uses: actions/upload-artifact@v4
@@ -107,17 +136,21 @@ jobs:
 
             Perombakan besar Nevera: versi ini dirilis sebagai **0.1-beta**.
 
+            > **Pasang ulang sekali:** mulai versi ini Nevera ditandatangani dengan kunci rilis tetap. Kalau kamu memasang v4.4.0 atau v0.1-beta sebelumnya, uninstall versi lama dulu, lalu pasang APK ini. Setelah itu update berikutnya bisa dipasang menimpa seperti biasa.
+
             - **Histori Pemutaran Lokal**: Lagu yang kamu putar kini tercatat di perangkat tanpa perlu login / sign-in ke akun.
             - **Rekomendasi di Pencarian**: Halaman pencarian menampilkan rekomendasi lagu berdasarkan kebiasaan mendengarmu, sebelum kamu mengetik apa pun.
             - **Bacaan Lirik Otomatis**: Baris cara baca Latin untuk lirik Jepang (romaji), Korea (romanisasi), dan China (pinyin).
             - **Glow Bass/Treble Lebih Sinkron**: Glow kini memakai kompensasi latency yang mengikuti perangkat output yang sedang dipakai, agar lebih seirama dengan bass.
             - **Share Lyric Video**: Render share lyric menampilkan progress persen selama proses render berlangsung.
             - **Logo Aplikasi di Header**: Ikon di samping tulisan Nevera kini memakai logo aplikasi Nevera.
-            - **Install Timpa Aman**: Tetap bisa dipasang langsung di atas versi sebelumnya tanpa uninstall, karena versionCode naik.
+            - **Update Otomatis Lebih Tepat**: Updater di aplikasi kini mengunduh APK yang cocok dengan jenis HP-mu, dan membandingkan nomor build sehingga update tetap terdeteksi walau nomor versi diulang.
 
             **Pilih APK:**
             - `Nevera-v${{ steps.version.outputs.version }}-arm64.apk` (Direkomendasikan untuk mayoritas HP Android modern, lebih ringan)
             - `Nevera-v${{ steps.version.outputs.version }}-universal.apk` (Semua arsitektur CPU)
+
+            <!-- nevera-version-code: ${{ steps.version.outputs.code }} -->
           files: |
             release-assets/Nevera-v${{ steps.version.outputs.version }}-arm64.apk
             release-assets/Nevera-v${{ steps.version.outputs.version }}-universal.apk
